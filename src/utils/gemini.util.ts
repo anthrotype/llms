@@ -384,10 +384,24 @@ export function buildRequestBody(
     };
   });
 
-  const body = {
+  const body: any = {
     contents,
     tools: tools.length ? tools : undefined,
   };
+
+  // Configure thinking for Gemini 2.5 (Pro and Flash) models
+  // but not for Gemini 2.5 Flash Lite as that's meant to be used for quick responses
+  if (request.model?.includes("gemini-2.5")) {
+    const isLite = request.model?.endsWith("-lite");
+    body.generationConfig = {
+      ...body.generationConfig,
+      thinkingConfig: {
+        // 0 means no thinking, -1 means dynamically allocated thinking budget
+        thinkingBudget: isLite ? 0 : -1,
+        includeThoughts: isLite ? false : true,
+      },
+    };
+  }
 
   if (request.tool_choice) {
     const toolConfig = {
@@ -532,6 +546,7 @@ export async function transformResponseOut(
             arguments: JSON.stringify(part.functionCall?.args || {}),
           },
         })) || [];
+    const signature = Date.now().toString();
     const res = {
       id: jsonResponse.responseId,
       choices: [
@@ -542,13 +557,21 @@ export async function transformResponseOut(
             )?.toLowerCase() || null,
           index: 0,
           message: {
-            content:
-              jsonResponse.candidates[0].content?.parts
-                ?.filter((part: Part) => part.text)
-                ?.map((part: Part) => part.text)
-                ?.join("\n") || "",
+            content: jsonResponse.candidates[0].content?.parts
+              ?.filter((part: any) => !part.thought && part.text)
+              ?.map((part: any) => part.text)
+              ?.join("\n") || "",
             role: "assistant",
             tool_calls: tool_calls.length > 0 ? tool_calls : undefined,
+            thinking: jsonResponse.candidates[0].content?.parts?.some((p: any) => p.thought)
+              ? {
+                  content: jsonResponse.candidates[0].content.parts
+                    .filter((p: any) => p.thought && p.text)
+                    .map((p: any) => p.text)
+                    .join(""),
+                  signature: signature,
+                }
+              : undefined,
           },
         },
       ],
@@ -575,138 +598,268 @@ export async function transformResponseOut(
 
     const decoder = new TextDecoder();
     const encoder = new TextEncoder();
-
-    const processLine = (
-      line: string,
-      controller: ReadableStreamDefaultController
-    ) => {
-      if (line.startsWith("data: ")) {
-        const chunkStr = line.slice(6).trim();
-        if (chunkStr) {
-          logger?.debug({ chunkStr }, `${providerName} chunk:`);
-          try {
-            let chunk = JSON.parse(chunkStr);
-
-            // Handle OAuth response format (unwrap if needed)
-            if (chunk.response) {
-              chunk = chunk.response;
-            }
-
-            // Check if chunk has valid structure
-            if (!chunk.candidates || !chunk.candidates[0]) {
-              logger?.debug(`Invalid chunk structure:`, chunkStr);
-              return;
-            }
-
-            const candidate = chunk.candidates[0];
-            const parts = candidate.content?.parts || [];
-
-            const tool_calls = parts
-              .filter((part: Part) => part.functionCall)
-              .map((part: Part) => ({
-                id:
-                  part.functionCall?.id ||
-                  `tool_${Math.random().toString(36).substring(2, 15)}`,
-                type: "function",
-                function: {
-                  name: part.functionCall?.name,
-                  arguments: JSON.stringify(part.functionCall?.args || {}),
-                },
-              }));
-
-            const textContent = parts
-              .filter((part: Part) => part.text)
-              .map((part: Part) => part.text)
-              .join("\n");
-
-            const res = {
-              choices: [
-                {
-                  delta: {
-                    role: "assistant",
-                    content: textContent || "",
-                    tool_calls: tool_calls.length > 0 ? tool_calls : undefined,
-                  },
-                  finish_reason: candidate.finishReason?.toLowerCase() || null,
-                  index: candidate.index || (tool_calls.length > 0 ? 1 : 0),
-                  logprobs: null,
-                },
-              ],
-              created: parseInt(new Date().getTime() / 1000 + "", 10),
-              id: chunk.responseId || "",
-              model: chunk.modelVersion || "",
-              object: "chat.completion.chunk",
-              system_fingerprint: "fp_a49d71b8a1",
-              usage: {
-                completion_tokens:
-                  chunk.usageMetadata?.candidatesTokenCount || 0,
-                prompt_tokens: chunk.usageMetadata?.promptTokenCount || 0,
-                cached_content_token_count:
-                  chunk.usageMetadata?.cachedContentTokenCount || null,
-                total_tokens: chunk.usageMetadata?.totalTokenCount || 0,
-              },
-            };
-            if (candidate?.groundingMetadata?.groundingChunks?.length) {
-              res.choices[0].delta.annotations =
-                candidate.groundingMetadata.groundingChunks.map(
-                  (groundingChunk, index) => {
-                    const support =
-                      candidate?.groundingMetadata?.groundingSupports?.filter(
-                        (item) => item.groundingChunkIndices?.includes(index)
-                      );
-                    return {
-                      type: "url_citation",
-                      url_citation: {
-                        url: groundingChunk?.web?.uri || "",
-                        title: groundingChunk?.web?.title || "",
-                        content: support?.[0]?.segment?.text || "",
-                        start_index: support?.[0]?.segment?.startIndex || 0,
-                        end_index: support?.[0]?.segment?.endIndex || 0,
-                      },
-                    };
-                  }
-                );
-            }
-            controller.enqueue(
-              encoder.encode(`data: ${JSON.stringify(res)}\n\n`)
-            );
-          } catch (error: any) {
-            logger?.error(
-              `Error parsing ${providerName} stream chunk`,
-              chunkStr,
-              error.message
-            );
-          }
-        }
-      }
-    };
+    let thinkingContent = "";
+    let isThinkingComplete = false;
+    let buffer = ""; // Buffer for incomplete data
 
     const stream = new ReadableStream({
       async start(controller) {
         const reader = response.body!.getReader();
-        let buffer = "";
+
+        // Process buffer function
+        const processBuffer = (
+          buffer: string,
+          controller: ReadableStreamDefaultController,
+          encoder: TextEncoder
+        ) => {
+          const lines = buffer.split("\n");
+          for (const line of lines) {
+            if (line.trim()) {
+              controller.enqueue(encoder.encode(line + "\n"));
+            }
+          }
+        };
+
+        // Process line function
+        const processLine = (
+          line: string,
+          context: {
+            controller: ReadableStreamDefaultController;
+            encoder: typeof TextEncoder;
+            thinkingContent: () => string;
+            appendThinkingContent: (content: string) => void;
+            isThinkingComplete: () => boolean;
+            setThinkingComplete: (val: boolean) => void;
+          }
+        ) => {
+          const { controller, encoder } = context;
+
+          if (line.startsWith("data: ") && line.trim() !== "data: [DONE]") {
+            const chunkStr = line.slice(6).trim();
+            if (chunkStr) {
+              logger?.debug({ chunkStr }, `${providerName} chunk:`);
+              try {
+                let chunk = JSON.parse(chunkStr);
+
+                // Handle OAuth response format (unwrap if needed)
+                if (chunk.response) {
+                  chunk = chunk.response;
+                }
+
+                // Check if chunk has valid structure
+                if (!chunk.candidates || !chunk.candidates[0]) {
+                  logger?.debug(`Invalid chunk structure:`, chunkStr);
+                  return;
+                }
+
+                const candidate = chunk.candidates[0];
+                const parts = candidate.content?.parts || [];
+
+                // Separate thinking parts from regular content parts
+                const thinkingParts = parts.filter((part: Part) => (part as any).thought && part.text);
+                const contentParts = parts.filter((part: Part) => !(part as any).thought && part.text);
+                const toolParts = parts.filter((part: Part) => part.functionCall);
+
+                // Extract thinking content from delta
+                if (thinkingParts.length > 0) {
+                  const thinkingText = thinkingParts.map((part: Part) => part.text).join("");
+                  context.appendThinkingContent(thinkingText);
+
+                  const thinkingChunk = {
+                    choices: [
+                      {
+                        delta: {
+                          role: "assistant",
+                          thinking: {
+                            content: thinkingText,
+                          },
+                        },
+                        finish_reason: null,
+                        index: 0,
+                        logprobs: null,
+                      },
+                    ],
+                    created: parseInt(new Date().getTime() / 1000 + "", 10),
+                    id: chunk.responseId || "",
+                    model: chunk.modelVersion || "",
+                    object: "chat.completion.chunk",
+                    system_fingerprint: "fp_a49d71b8a1",
+                  };
+                  const thinkingLine = `data: ${JSON.stringify(thinkingChunk)}\n\n`;
+                  controller.enqueue(encoder.encode(thinkingLine));
+                  return;
+                }
+
+                // Check if thinking is complete (when we have content/tool parts but accumulated thinking)
+                if (
+                  (contentParts.length > 0 || toolParts.length > 0) &&
+                  context.thinkingContent() &&
+                  !context.isThinkingComplete()
+                ) {
+                  context.setThinkingComplete(true);
+                  logger?.debug("Thinking complete.");
+                  const signature = Date.now().toString();
+
+                  // Create a new chunk with complete thinking block
+                  const thinkingChunk = {
+                    choices: [
+                      {
+                        delta: {
+                          role: "assistant",
+                          thinking: {
+                            content: context.thinkingContent(),
+                            signature: signature,
+                          },
+                        },
+                        finish_reason: null,
+                        index: 0,
+                        logprobs: null,
+                      },
+                    ],
+                    created: parseInt(new Date().getTime() / 1000 + "", 10),
+                    id: chunk.responseId || "",
+                    model: chunk.modelVersion || "",
+                    object: "chat.completion.chunk",
+                    system_fingerprint: "fp_a49d71b8a1",
+                  };
+                  // Send the thinking summary chunk
+                  const thinkingLine = `data: ${JSON.stringify(thinkingChunk)}\n\n`;
+                  controller.enqueue(encoder.encode(thinkingLine));
+                }
+
+                // Handle regular content and tool calls
+                if (contentParts.length > 0 || toolParts.length > 0) {
+                  const tool_calls = toolParts.map((part: Part) => ({
+                    id:
+                      part.functionCall?.id ||
+                      `tool_${Math.random().toString(36).substring(2, 15)}`,
+                    type: "function",
+                    function: {
+                      name: part.functionCall?.name,
+                      arguments: JSON.stringify(part.functionCall?.args || {}),
+                    },
+                  }));
+
+                  const textContent = contentParts
+                    .map((part: Part) => part.text)
+                    .join("\n");
+
+                  const res = {
+                    choices: [
+                      {
+                        delta: {
+                          role: "assistant",
+                          content: textContent || "",
+                          tool_calls: tool_calls.length > 0 ? tool_calls : undefined,
+                        },
+                        finish_reason: candidate.finishReason?.toLowerCase() || null,
+                        index: context.isThinkingComplete() ? 1 : (tool_calls.length > 0 ? 1 : 0),
+                        logprobs: null,
+                      },
+                    ],
+                    created: parseInt(new Date().getTime() / 1000 + "", 10),
+                    id: chunk.responseId || "",
+                    model: chunk.modelVersion || "",
+                    object: "chat.completion.chunk",
+                    system_fingerprint: "fp_a49d71b8a1",
+                    usage: {
+                      completion_tokens:
+                        chunk.usageMetadata?.candidatesTokenCount || 0,
+                      prompt_tokens: chunk.usageMetadata?.promptTokenCount || 0,
+                      cached_content_token_count:
+                        chunk.usageMetadata?.cachedContentTokenCount || null,
+                      total_tokens: chunk.usageMetadata?.totalTokenCount || 0,
+                    },
+                  };
+
+                  if (candidate?.groundingMetadata?.groundingChunks?.length) {
+                    res.choices[0].delta.annotations =
+                      candidate.groundingMetadata.groundingChunks.map(
+                        (groundingChunk, index) => {
+                          const support =
+                            candidate?.groundingMetadata?.groundingSupports?.filter(
+                              (item) => item.groundingChunkIndices?.includes(index)
+                            );
+                          return {
+                            type: "url_citation",
+                            url_citation: {
+                              url: groundingChunk?.web?.uri || "",
+                              title: groundingChunk?.web?.title || "",
+                              content: support?.[0]?.segment?.text || "",
+                              start_index: support?.[0]?.segment?.startIndex || 0,
+                              end_index: support?.[0]?.segment?.endIndex || 0,
+                            },
+                          };
+                        }
+                      );
+                  }
+
+                  // Send the modified chunk
+                  const modifiedLine = `data: ${JSON.stringify(res)}\n\n`;
+                  controller.enqueue(encoder.encode(modifiedLine));
+                }
+              } catch (error: any) {
+                logger?.error(
+                  `Error parsing ${providerName} stream chunk`,
+                  chunkStr,
+                  error.message
+                );
+                // If JSON parsing fails, pass through the original line
+                controller.enqueue(encoder.encode(line + "\n"));
+              }
+            }
+          } else {
+            // Pass through non-data lines (like [DONE])
+            controller.enqueue(encoder.encode(line + "\n"));
+          }
+        };
+
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) {
-              if (buffer) {
-                processLine(buffer, controller);
+              // Process remaining data in buffer
+              if (buffer.trim()) {
+                processBuffer(buffer, controller, encoder);
               }
               break;
             }
 
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split("\n");
+            const chunk = decoder.decode(value, { stream: true });
+            buffer += chunk;
 
-            buffer = lines.pop() || "";
+            // Process complete lines from buffer
+            const lines = buffer.split("\n");
+            buffer = lines.pop() || ""; // Keep incomplete line in buffer
 
             for (const line of lines) {
-              processLine(line, controller);
+              if (!line.trim()) continue;
+
+              try {
+                processLine(line, {
+                  controller,
+                  encoder: encoder,
+                  thinkingContent: () => thinkingContent,
+                  appendThinkingContent: (content) => (thinkingContent += content),
+                  isThinkingComplete: () => isThinkingComplete,
+                  setThinkingComplete: (val) => (isThinkingComplete = val),
+                });
+              } catch (error) {
+                console.error("Error processing line:", line, error);
+                // Pass through original line if parsing fails
+                controller.enqueue(encoder.encode(line + "\n"));
+              }
             }
           }
         } catch (error) {
+          console.error("Stream error:", error);
           controller.error(error);
         } finally {
+          try {
+            reader.releaseLock();
+          } catch (e) {
+            console.error("Error releasing reader lock:", e);
+          }
           controller.close();
         }
       },
