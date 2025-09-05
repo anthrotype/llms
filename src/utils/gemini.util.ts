@@ -1,5 +1,60 @@
 import { UnifiedChatRequest, UnifiedMessage } from "../types/llm";
 import { Content, ContentListUnion, Part, ToolListUnion } from "@google/genai";
+import * as os from "os";
+import * as path from "path";
+import * as fs from "fs/promises";
+import { spawn } from "child_process";
+
+const OAUTH_FILE = path.join(os.homedir(), ".gemini", "oauth_creds.json");
+
+export interface OAuthCredentials {
+  access_token: string;
+  expiry_date: number;
+}
+
+export async function loadOAuthCredentials(): Promise<OAuthCredentials | null> {
+  try {
+    const credsJson = await fs.readFile(OAUTH_FILE, "utf-8");
+    return JSON.parse(credsJson);
+  } catch (error) {
+    return null;
+  }
+}
+
+export function isTokenExpired(creds: OAuthCredentials): boolean {
+  return creds.expiry_date < Date.now();
+}
+
+export async function refreshOAuthToken(geminiPath: string, logger?: any): Promise<void> {
+  logger?.info("Gemini token expired. Attempting to refresh via CLI...");
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(geminiPath, ['-m', 'gemini-2.5-flash-lite', '-p', 'Hi'], {
+      detached: true,
+      stdio: 'ignore'
+    });
+
+    child.on('close', async (code) => {
+      if (code !== 0) {
+        const errorMsg = `Gemini CLI process exited with code ${code}`;
+        logger?.error(errorMsg);
+        return reject(new Error(errorMsg));
+      }
+      try {
+        logger?.info("Successfully refreshed Gemini token.");
+        resolve();
+      } catch (error) {
+        logger?.error({ err: error }, "Failed to read updated credentials after refresh.");
+        reject(error);
+      }
+    });
+
+    child.on('error', (err) => {
+      logger?.error({ err }, "Failed to spawn Gemini CLI process.");
+      reject(err);
+    });
+  });
+}
 
 export function cleanupParameters(obj: any, keyName?: string): void {
   if (!obj || typeof obj !== "object") {
@@ -356,6 +411,27 @@ export function buildRequestBody(
   return body;
 }
 
+export function buildRequestBodyWithMode(
+  request: UnifiedChatRequest,
+  isOAuthMode: boolean,
+  model?: string,
+  project?: string
+): Record<string, any> {
+  const baseBody = buildRequestBody(request);
+
+  if (isOAuthMode) {
+    // OAuth mode: wrap the request and add model/project at top level
+    return {
+      request: baseBody,
+      model: model || request.model,
+      project,
+    };
+  } else {
+    // API key mode: return the base body as-is
+    return baseBody;
+  }
+}
+
 export function transformRequestOut(
   request: Record<string, any>
 ): UnifiedChatRequest {
@@ -437,7 +513,12 @@ export async function transformResponseOut(
   logger?: any
 ): Promise<Response> {
   if (response.headers.get("Content-Type")?.includes("application/json")) {
-    const jsonResponse: any = await response.json();
+    let jsonResponse: any = await response.json();
+
+    // Handle OAuth response format (unwrap if needed)
+    if (jsonResponse.response) {
+      jsonResponse = jsonResponse.response;
+    }
     const tool_calls =
       jsonResponse.candidates[0].content?.parts
         ?.filter((part: Part) => part.functionCall)
@@ -504,11 +585,16 @@ export async function transformResponseOut(
         if (chunkStr) {
           logger?.debug({ chunkStr }, `${providerName} chunk:`);
           try {
-            const chunk = JSON.parse(chunkStr);
+            let chunk = JSON.parse(chunkStr);
+
+            // Handle OAuth response format (unwrap if needed)
+            if (chunk.response) {
+              chunk = chunk.response;
+            }
 
             // Check if chunk has valid structure
             if (!chunk.candidates || !chunk.candidates[0]) {
-              log(`Invalid chunk structure:`, chunkStr);
+              logger?.debug(`Invalid chunk structure:`, chunkStr);
               return;
             }
 
